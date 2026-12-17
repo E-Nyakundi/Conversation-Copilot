@@ -1,184 +1,244 @@
-# Conversation Copilot — Backend (Phase 0 + Phase 1)
+# Conversation Copilot
 
-Dockerized from the start: Django + Channels (ASGI/WebSocket) + Redis, ready to sit behind a Cloudflare Tunnel.
+Conversation Copilot is a live conversational assistant for interviews and spoken interactions. It streams PCM16 microphone audio from a Flutter app or browser to a Django/Channels server, performs VAD and transcription, identifies speakers, extracts conversation intent, and generates answer suggestions grounded in the user's profile and knowledge documents.
 
-## What's included right now
+The repository includes a Django ASGI backend, Flutter client, Next.js staff administration UI, browser test pages, Docker Compose deployment files, and Caddy configuration.
 
-**Phase 0 (infra/feasibility):**
-- `docker-compose.yml` — Redis, Django/Channels backend, optional Cloudflare Tunnel service
-- `server/audio/consumers.py` — `PingConsumer` for round-trip latency testing
-- `server/latency_test.html` — a zero-dependency page to test WebSocket
-  latency from your phone's browser before the Capacitor app exists
+## Executive overview
 
-**Phase 1 (local conversation listener) — new:**
-- `server/audio/vad.py` — Silero VAD wrapper (lazy-loaded singleton, 512-sample/16kHz frames)
-- `server/stt/engine.py` — faster-whisper wrapper (lazy-loaded singleton, produces text + a confidence proxy from avg_logprob)
-- `server/audio/speaker.py` — 2-speaker labeling: a naive pause-based A/B labeler (default, zero extra deps) and an opt-in real diarizer via `pyannote.audio` (`ENABLE_DIARIZATION=1`)
-- `server/audio/consumers.py` — `AudioStreamConsumer`: accepts raw PCM16/16kHz audio over WebSocket, runs VAD to segment speech, emits partial transcripts while speaking and a final transcript + persisted `Turn` when a segment closes
-- `server/conversation/models.py` — `Session` and `Turn` models (+ Django admin registration for quick inspection)
-- `server/api/` — REST endpoints for session management (`/api/sessions/`, `/api/sessions/<id>/`, `/api/sessions/<id>/end/`)
-- `server/audio_test.html` — a zero-dependency page that captures your mic, streams it to `AudioStreamConsumer`, and renders the live transcript — the Phase 1 equivalent of `latency_test.html`, standing in until the Capacitor app exists
-
-## 1. First run (local only, no tunnel yet)
-
-```bash
-cd conversation-copilot
-cp server/.env.example server/.env
-docker compose up --build redis backend
+```mermaid
+flowchart LR
+    A[Flutter app or browser] -->|16 kHz mono PCM16 WebSocket| B[AudioStreamConsumer]
+    B --> C[Silero VAD]
+    C -->|finalized segment| D[Groq Whisper or faster-whisper]
+    D --> E[Speaker assignment]
+    E --> F[Turn persistence]
+    F --> G[Intent extraction]
+    G -->|question| H[Answer and level routing]
+    H --> I[Profile, recent turns, knowledge retrieval]
+    I --> J[Groq LLM or local GGUF]
+    J --> K[Suggestion persistence and WebSocket message]
+    F --> L[(SQLite)]
+    G --> L
+    K --> L
 ```
 
-Visit `http://localhost:8000/health/` — should return `{"status": "ok"}`.
+The server is the source of truth. The clients capture audio and display session data; speech recognition and LLM inference run on the server. Redis backs Channels, SQLite stores application records, and a persisted FAISS index stores knowledge embeddings.
 
-## 2. Set up the Cloudflare Tunnel (Phase 0, step 2)
+## Problem and motivation
 
-```bash
-# One-time, outside Docker:
-cloudflared tunnel login
-cloudflared tunnel create copilot
+The project is intended to reduce the cognitive load of an interview or live conversation by presenting a candidate-specific answer after a question or imperative prompt is spoken. The implementation also keeps a transcript and generated suggestions for later review.
+
+This is a practical assistant, not a guarantee of correctness. Extracted items and generated answers can be wrong.
+
+## Intended users and use cases
+
+- Individual users practicing interviews or other spoken conversations.
+- Coding and non-coding interview sessions.
+- Users uploading a CV, LinkedIn/GitHub profile PDF, or plain-text notes.
+- Staff administrators inviting users and controlling session counts and account access.
+- Sibling backend services using the stateless external transcription API.
+- Developers testing WebSocket latency and audio streaming in a browser.
+
+## Implemented features
+
+### Live audio
+
+- Native capture at 16 kHz, mono, PCM16 using `package:record`.
+- Browser capture through `web/audio_capture.js`.
+- WebSocket audio sessions, optional session resume, and bearer-token authentication.
+- Server-side Silero VAD and adaptive trailing-silence finalization.
+- Groq Whisper or local faster-whisper transcription.
+- Trailing-silence trimming, minimum-segment filtering, and bounded audio backlogs.
+- A one-shot warning at 90 minutes and a 120-minute hard stop for normal sessions.
+
+### Speaker identification
+
+Three modes are implemented:
+
+1. **Embedding** — session-persistent Pyannote voice embeddings, supporting more than two speakers.
+2. **Pyannote full** — legacy segment-level labeling.
+3. **Naive** — a configurable silence-gap A/B-style fallback.
+
+Embedding/full models can fail or time out; both routes fall back to the naive labeler. Very short segments skip embeddings.
+
+### Conversation extraction
+
+- A rule-based regex/keyword extractor finds questions, decisions, requests, objections, action items, and topic changes.
+- Optional LLM extraction can run for every turn.
+- Hybrid mode runs rule-based extraction first and calls Groq only when it finds no items.
+- LLM failures fall back to the rule-based result.
+- Multiple questions in one finalized turn are merged into one combined suggestion call, while extraction rows remain separate.
+
+### Answer generation
+
+- Quick, medium, and detailed answer levels.
+- Rule-based prose/code/code-and-prose format classification.
+- A code-only answer is converted to code plus a spoken prose companion in the live pipeline.
+- Groq is primary for suggestions; a local llama.cpp/GGUF model is the fallback.
+- Prompts contain recent-turn context, user identity/persona context, and relevant knowledge chunks.
+- Suggestions are persisted with model name, latency, level, format, and extraction confidence.
+
+### Knowledge and personalization
+
+- PDF and plain-text owner-scoped documents.
+- PDF text extraction through `pypdf`.
+- Paragraph-aware character chunks with configurable overlap.
+- `sentence-transformers` embeddings and a persisted FAISS flat inner-product index.
+- Retrieval overfetching followed by owner filtering in the database.
+- Optional cached persona summary generated from knowledge content.
+
+### Accounts and administration
+
+- Custom email-based Django user model.
+- Hand-issued bearer tokens shared across REST and WebSockets.
+- Invite/temporary-password/password-change flow.
+- Session-count quotas, active/revoked state, usage events, and manual quota adjustments.
+- Next.js staff dashboard for users and quota management.
+- Django admin for ORM inspection.
+
+## Current implementation status
+
+| Area | Status |
+|---|---|
+| Flutter audio capture | Implemented for native/web adapters |
+| Django WebSocket pipeline | Implemented |
+| Final-turn persistence | Implemented |
+| Rule-based extraction | Implemented |
+| LLM/hybrid extraction | Implemented, opt-in |
+| Groq/local suggestion routing | Implemented |
+| Personal knowledge RAG | Implemented |
+| Multi-tenancy and auth | Implemented |
+| Staff administration UI | Implemented |
+| External transcription API | Implemented |
+| Docker production stack | Implemented |
+| Floating overlay teleprompter | Not present in the Flutter source |
+| Streaming incremental STT | Not implemented |
+| Postgres | SQLite is the only configured database |
+| GitHub Actions deployment workflow | No workflow is present |
+
+The build-plan documents contain historical and aspirational phases that are not all implemented. This README is based on executable source and configuration.
+
+## Technology stack
+
+| Layer | Choice |
+|---|---|
+| Backend | Python 3.11, Django 5.0, Channels, Daphne |
+| Messaging | Redis 7, `channels_redis` |
+| Database | SQLite |
+| Mobile/client | Flutter/Dart; `record`, `web_socket_channel`, `http`, secure storage |
+| Staff UI | Next.js 14, React 18 |
+| VAD | Silero VAD, ONNX Runtime |
+| STT | Groq Whisper API or faster-whisper |
+| Speaker identity | pyannote.audio or naive gap labeler |
+| LLM | Groq OpenAI-compatible API or llama.cpp GGUF |
+| Embeddings | `sentence-transformers` |
+| Vector index | FAISS CPU |
+| PDF | `pypdf` |
+| Deployment | Docker Compose and Caddy |
+
+## Architecture
+
+### Data flow
+
+1. The client opens an authenticated audio WebSocket.
+2. The server creates or resumes an owned session.
+3. PCM16 frames are split into fixed VAD windows.
+4. Speech is segmented, and trailing silence is trimmed.
+5. STT produces the finalized text.
+6. Speaker identity is assigned.
+7. A `Turn` is persisted and emitted.
+8. Extraction creates persisted `Extraction` rows.
+9. Question rows trigger an asynchronous suggestion task.
+10. Profile, recent turns, and knowledge chunks are passed to the suggestion router.
+11. The generated `Suggestion` is persisted and emitted.
+
+```mermaid
+flowchart TB
+    subgraph Clients
+        F[Flutter app]
+        B[Browser test UI]
+        A[Next.js admin UI]
+    end
+    subgraph Edge
+        C[Caddy TLS reverse proxy]
+    end
+    subgraph Django ASGI
+        H[HTTP views]
+        W[Channels WebSocket]
+    end
+    subgraph Processing
+        V[Silero VAD]
+        S[STT]
+        D[Speaker assignment]
+        X[Intent extraction]
+        L[Suggestion generation]
+        R[Knowledge retrieval]
+    end
+    subgraph Persistence
+        DB[(SQLite)]
+        RD[(Redis)]
+        FX[(FAISS)]
+    end
+    F --> C
+    B --> C
+    A --> C
+    C --> H
+    C --> W
+    W --> V --> S --> D --> X
+    X --> L --> R --> FX
+    H --> DB
+    W --> RD
+    X --> DB
+    L --> DB
 ```
 
-This gives you a tunnel token. Put it in `server/.env` as `TUNNEL_TOKEN`.
-Then either:
+## Repository structure
 
-- run `cloudflared` as its own compose service: `docker compose up cloudflared`
-- or run it directly on the host: `cloudflared tunnel run copilot`
-
-Either way, note the public `https://...trycloudflare.com` (or your own
-domain, if you've mapped one) — you'll use `wss://` + that host for
-WebSocket connections.
-
-## 3. Run the latency test (Phase 0, step 4)
-
-1. Open `server/latency_test.html` directly in a browser (no server needed to view it).
-2. Enter `wss://<your-tunnel-host>/ws/ping/`.
-3. Click Connect, then Send Ping a handful of times.
-4. **Do this on your phone over cellular data, not home wifi** — that's the
-   realistic case the whole architecture depends on.
-
-Record the round-trip numbers. This determines whether Completion Mode
-(the stretch phase) is ever worth attempting later.
-
-### Recorded numbers (Phase 0 decision gate)
-
-| Network | Round trip | Up | Down |
-|---|---|---|---|
-| Home wifi (computer, via Firefox) | ~273–278ms | ~211ms | ~61ms |
-| Phone, cellular data | _pending_ | | |
-| Phone, different wifi network | _pending_ | | |
-
-Home-wifi number sits right at the edge of the ~250–300ms Completion Mode
-threshold in the build plan. The cellular number is the one that actually
-decides it — home wifi latency is not representative of the real usage
-path.
-
-## 4. Try Phase 1: live transcript over WebSocket
-
-```bash
-docker compose up --build redis backend
+```text
+server/
+├── accounts/        custom users, bearer tokens, quotas, staff APIs
+├── ai/              prompts, answer formats, local/cloud routing
+├── api/             session/profile REST and external transcription
+├── audio/           WebSocket consumer, VAD, speakers, completion
+├── conversation/    session/turn/extraction/suggestion models and usage
+├── knowledge/       documents, chunking, embeddings, PDF and FAISS
+├── stt/             local and cloud transcription
+└── copilot/         settings, ASGI, URLs and routing
+flutter_app/
+├── lib/screens/     application screens
+├── lib/audio/       native/web microphone capture
+├── lib/auth/        login and token storage
+├── lib/data/        REST repositories
+└── lib/ws/          WebSocket protocol wrapper
+admin-ui/            Next.js staff dashboard
+design/mockups/      static HTML interface mockups
+infra/                production Compose and Caddy snippet
+docker-compose.yml    local Redis/backend stack
+index.html            Django-served browser audio UI
+Makefile              environment-specific container commands
 ```
 
-Then, either locally or over the tunnel from your phone:
+## Database design
 
-1. Open `server/audio_test.html` directly in a browser.
-2. Enter `wss://<host>/ws/audio/` (omit a session id to start a new one).
-3. Click **Connect**, then **Start Mic**, and talk. You should see a live
-   `partial` line update while you're speaking, replaced by a finalized
-   `A: ...` / `B: ...` line a beat after you pause.
-4. Click **End Session** when done — this flushes any in-progress segment
-   and marks the session ended in the DB.
+**Account domain**
 
-Check `/api/sessions/` and `/api/sessions/<id>/` to see persisted sessions
-and their turns (also visible in `/admin/` if you've created a superuser
-with `python manage.py createsuperuser`).
+- `accounts.User`: custom email-based Django user.
+- `AuthToken`: one live bearer token per user.
+- `TenantQuota`: active status plus maximum/used session count.
+- `UsageEvent`: session usage or manual quota adjustments.
 
-### First-run notes for Phase 1
+**Conversation domain**
 
-- **Model downloads on first use, not first boot.** Both Silero VAD
-  (via `torch.hub`, cached under `~/.cache/torch/hub`) and the
-  faster-whisper model (cached under `~/.cache/huggingface`) download
-  lazily the first time a WebSocket connection actually sends audio — not
-  when the container starts. Expect the *first* session to have a delay
-  before transcripts start flowing; subsequent runs are fast.
-- **`WHISPER_MODEL_SIZE` is an unmeasured starting guess** (`small`, per
-  `.env.example`) — the build plan's Phase 2 explicitly calls for
-  benchmarking 2–3 sizes against your actual server hardware once
-  extraction work starts. Don't read `small` as a considered choice.
-- **Speaker labeling is naive by default**: an A/B flip triggered by a
-  configurable silence gap (`SPEAKER_FLIP_GAP_SECONDS`, default 0.7s) —
-  see `server/audio/speaker.py` for exactly what it will and won't get
-  right. Real diarization via `pyannote.audio` is wired in but opt-in
-  (`ENABLE_DIARIZATION=1` + `HF_TOKEN` — needs accepting
-  `pyannote/speaker-diarization-3.1`'s terms on huggingface.co first).
-- **Partial transcripts are not persisted** — only finalized `Turn`s hit
-  the DB, by design (see the docstring in `conversation/models.py`).
+- `Session`: owner, title, mode, timestamps, and bonus status.
+- `Turn`: speaker, text, timestamps, and transcription confidence.
+- `Extraction`: extracted type/text/confidence/subtype linked to a session and turn.
+- `Suggestion`: generated answer, format, level, model, latency, and source turn.
+- `UserProfile`: owner, name, role, biography, and persona summary.
 
-## 5. Try Phase 2: conversation understanding (extraction)
+**Knowledge domain**
 
-Phase 2 runs automatically as part of Phase 1's pipeline — no separate
-setup needed. Every time a `Turn` finalizes, `conversation/intent.py` runs
-against its text and, if anything matches, persists `Extraction` rows and
-sends an extra WebSocket message:
+- `Document`: owner, title, and original text.
+- `Chunk`: document, text, order, and FAISS vector ID.
 
-```json
-{"type": "extraction", "turn_id": "...", "items": [
-  {"type": "question", "text": "...", "confidence": 0.9}
-]}
-```
-
-Extraction types: `question`, `decision`, `request`, `objection`,
-`action_item`, `topic_change`.
-
-- Check `/api/sessions/<id>/extractions/` (optionally `?type=question`) to
-  see everything extracted from a session so far.
-- Also visible per-session in `/admin/` alongside turns.
-
-### Scoring the extractor (the build plan's go/no-go checkpoint)
-
-```bash
-python manage.py score_extraction                      # all 3 sample transcripts
-python manage.py score_extraction --transcript sales_call
-python manage.py score_extraction --type question
-```
-
-This runs the extractor against `conversation/fixtures/sample_transcripts.json`
-and prints every line next to whatever got extracted from it, so you can
-read through and judge false positives/negatives by eye — that's the
-actual checkpoint, not something a script can grade for you. Add your own
-transcripts to that fixture file (or swap in real ones) before treating
-this as settled.
-
-### What Phase 2 is, and isn't, right now
-
-- **Rule-based (regex/keyword), not an LLM.** This is a deliberate first
-  step, not a placeholder: it gives the go/no-go checkpoint something to
-  score before an LLM-based extractor is worth benchmarking against, per
-  the build plan. When you do get to benchmarking local model sizes,
-  compare them against this baseline's accuracy *and* latency — zero
-  extra deps, no model load, runs inline in the WebSocket handler with no
-  noticeable delay.
-- **Five of six types score well** against the bundled samples: question,
-  decision, request, objection, action_item. **`topic_change` is weak** —
-  turn-level lexical overlap between consecutive turns is a real but
-  noisy signal; see the caveat comment in `intent.py` before relying on it
-  for anything downstream (e.g. Phase 4 teleprompter targeting).
-- Extraction is best-effort and never blocks the transcript: it runs
-  after the `final` WebSocket message is sent, and any exception in it is
-  swallowed rather than taking the session down.
-
-## Next steps (Phase 3 — AI Copilot, basic suggestions)
-
-- Pipeline: detected question (from Phase 2's `Extraction` rows) →
-  conversation context → knowledge base (if available) → local LLM →
-  suggested answer
-- Single-shot suggestions only (no completion mode yet)
-- Suggestion delivered to phone over WebSocket, rendered in a basic UI
-
-## Notes
-
-- `DEBUG=1` and a placeholder `SECRET_KEY` are fine for local dev only —
-  tighten both before exposing this beyond your own testing.
-- SQLite is used for now per the build plan; swap to Postgres later only if
-  you need concurrent sessions or multi-device sync.
-- No auth is on the WebSocket/REST endpoints yet — fine for solo testing
-  behind your own tunnel, but worth a token check before this is reachable
-  by anyone besides you.
+SQLite stores ORM state and chunk text. FAISS stores vectors only. The index and chunk IDs must remain in sync.
